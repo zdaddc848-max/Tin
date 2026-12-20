@@ -1,0 +1,284 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      GODOT_VERSION: "4.3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Unpack project and locate it
+        run: |
+          shopt -s nullglob
+          for z in *.zip; do
+            echo "Unpacking $z"
+            unzip -q -o "$z" -d _unpacked
+          done
+          if [ -d _unpacked ]; then
+            ALL=$(find _unpacked -name project.godot | sort)
+          else
+            ALL=$(find . -name project.godot | sort)
+          fi
+          P=$(echo "$ALL" | grep V5 | head -n1)
+          if [ -z "$P" ]; then P=$(echo "$ALL" | head -n1); fi
+          if [ -z "$P" ]; then
+            echo "project.godot not found. Upload the project zip to the repo root."
+            exit 1
+          fi
+          echo "Project: $P"
+          echo "PROJECT_DIR=$(dirname "$P")" >> "$GITHUB_ENV"
+
+      - name: Apply fixes (landscape, black screen, diagnostics)
+        run: |
+          cat > /tmp/patch.py <<'PY'
+          import os
+          d = os.environ["PROJECT_DIR"]
+
+          def edit(rel, fn):
+              p = os.path.join(d, rel)
+              if not os.path.exists(p):
+                  print("missing", rel)
+                  return
+              s = open(p, encoding="utf-8", newline="").read()
+              n = fn(s)
+              if n != s:
+                  open(p, "w", encoding="utf-8", newline="").write(n)
+                  print("patched", rel)
+
+          def write(rel, text):
+              p = os.path.join(d, rel)
+              old = open(p, encoding="utf-8", newline="").read() if os.path.exists(p) else None
+              if old != text:
+                  open(p, "w", encoding="utf-8", newline="").write(text)
+                  print("wrote", rel)
+
+          READY_OLD = (
+              "func _ready() -> void:\n"
+              "\t_load_achievements()\n"
+              "\t_load_preferences()\n"
+              "\t_create_environment()\n"
+              "\t_create_level()\n"
+              "\t_create_player()\n"
+              "\t_create_stalker()\n"
+              "\t_create_audio()\n"
+              "\t_create_hud()\n"
+              "\t_update_objective()\n"
+              "\tplayer.process_mode = Node.PROCESS_MODE_DISABLED\n"
+              "\tstalker.process_mode = Node.PROCESS_MODE_DISABLED\n"
+              "\t_show_main_menu()\n"
+          )
+          READY_NEW = (
+              "var _dbg_label: Label\n"
+              "\n"
+              "func _dbg(text: String) -> void:\n"
+              "\tif _dbg_label == null:\n"
+              "\t\tvar dbg_layer := CanvasLayer.new()\n"
+              "\t\tdbg_layer.layer = 100\n"
+              "\t\tadd_child(dbg_layer)\n"
+              "\t\t_dbg_label = Label.new()\n"
+              "\t\t_dbg_label.position = Vector2(24.0, 24.0)\n"
+              "\t\t_dbg_label.add_theme_font_size_override(\"font_size\", 24)\n"
+              "\t\t_dbg_label.add_theme_color_override(\"font_color\", Color(1.0, 0.45, 0.2))\n"
+              "\t\tdbg_layer.add_child(_dbg_label)\n"
+              "\t_dbg_label.text = \"Loading: \" + text\n"
+              "\n"
+              "func _ready() -> void:\n"
+              "\t_dbg(\"1 saves\")\n"
+              "\t_load_achievements()\n"
+              "\t_load_preferences()\n"
+              "\t_dbg(\"2 environment\")\n"
+              "\t_create_environment()\n"
+              "\t_dbg(\"3 level\")\n"
+              "\t_create_level()\n"
+              "\t_dbg(\"4 player\")\n"
+              "\t_create_player()\n"
+              "\t_dbg(\"5 stalker\")\n"
+              "\t_create_stalker()\n"
+              "\t_dbg(\"6 audio\")\n"
+              "\t_create_audio()\n"
+              "\t_dbg(\"7 hud\")\n"
+              "\t_create_hud()\n"
+              "\t_dbg(\"8 objective\")\n"
+              "\t_update_objective()\n"
+              "\tplayer.process_mode = Node.PROCESS_MODE_DISABLED\n"
+              "\tstalker.process_mode = Node.PROCESS_MODE_DISABLED\n"
+              "\t_dbg(\"9 menu\")\n"
+              "\t_show_main_menu()\n"
+              "\tif is_instance_valid(_dbg_label):\n"
+              "\t\t_dbg_label.get_parent().queue_free()\n"
+          )
+
+          def game(s):
+              s = s.replace("var in_look_area := ", "var in_look_area: bool = ")
+              s = s.replace("var pause_overlay: Control\nvar run_button: Button\nvar pause_button: Button\n", "var pause_overlay: Control\n")
+              s = s.replace("var player: FirstPersonPlayer", "var player: PlayerController")
+              s = s.replace("var stalker: WatcherAI", "var stalker: Stalker")
+              if "func _return_to_menu" not in s:
+                  s = s.replace("func _make_material(", "func _return_to_menu() -> void:\n\tget_tree().paused = false\n\tget_tree().reload_current_scene()\n\nfunc _make_material(", 1)
+              if "_dbg(" not in s:
+                  s = s.replace(READY_OLD, READY_NEW, 1)
+              if "pause_button.anchor_top" not in s:
+                  s = s.replace("\tpause_button.add_theme_font_size_override(\"font_size\", 30)\n", "\tpause_button.anchor_top = 0.0\n\tpause_button.anchor_bottom = 0.0\n\tpause_button.add_theme_font_size_override(\"font_size\", 30)\n", 1)
+              return s
+
+          def player(s):
+              if "\trunning = sprinting" not in s:
+                  s = s.replace("\tsprinting = value and not crouching and not hidden\n", "\tsprinting = value and not crouching and not hidden\n\trunning = sprinting\n", 1)
+              return s
+
+          def stalker(s):
+              s = s.replace("var target: FirstPersonPlayer", "var target")
+              s = s.replace("var destination := target.global_position", "var destination: Vector3 = target.global_position")
+              s = s.replace("var distance := global_position.distance_to(target.global_position)", "var distance: float = global_position.distance_to(target.global_position)")
+              s = s.replace("var detection_range := 5.3 if target.crouching else 9.0", "var detection_range: float = 5.3 if target.crouching else 9.0")
+              return s
+
+          def joystick(s):
+              s = s.replace("var radius := min(", "var radius := minf(")
+              s = s.replace("var outer := min(", "var outer := minf(")
+              return s
+
+          def project(s):
+              s = s.replace("window/handheld/orientation=1", "window/handheld/orientation=0")
+              if "stretch/aspect" not in s:
+                  s = s.replace('window/stretch/mode="canvas_items"', 'window/stretch/mode="canvas_items"\nwindow/stretch/aspect="expand"')
+              return s
+
+          def presets(s):
+              return s.replace("screen/orientation=1", "screen/orientation=0")
+
+          BOOT = (
+              "extends Node3D\n"
+              "\n"
+              "func _ready() -> void:\n"
+              "\tvar failed: String = \"\"\n"
+              "\tfor script_name in [\"player_controller\", \"stalker\", \"joystick\", \"maxym\", \"game\"]:\n"
+              "\t\tvar path: String = \"res://scripts/\" + str(script_name) + \".gd\"\n"
+              "\t\tvar loaded = load(path)\n"
+              "\t\tif loaded == null or not loaded.can_instantiate():\n"
+              "\t\t\tfailed += path + \"\\n\"\n"
+              "\tif failed != \"\":\n"
+              "\t\t_show_error(\"SCRIPT DOES NOT COMPILE:\\n\" + failed)\n"
+              "\t\treturn\n"
+              "\tvar game_script = load(\"res://scripts/game.gd\")\n"
+              "\tvar game_node = game_script.new()\n"
+              "\tgame_node.name = \"Game\"\n"
+              "\tadd_child(game_node)\n"
+              "\n"
+              "func _show_error(message: String) -> void:\n"
+              "\tvar layer := CanvasLayer.new()\n"
+              "\tlayer.layer = 200\n"
+              "\tadd_child(layer)\n"
+              "\tvar back := ColorRect.new()\n"
+              "\tback.color = Color(0.25, 0.0, 0.0, 1.0)\n"
+              "\tback.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)\n"
+              "\tlayer.add_child(back)\n"
+              "\tvar label := Label.new()\n"
+              "\tlabel.text = message\n"
+              "\tlabel.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART\n"
+              "\tlabel.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)\n"
+              "\tlabel.add_theme_font_size_override(\"font_size\", 28)\n"
+              "\tlayer.add_child(label)\n"
+          )
+          MAIN = (
+              "[gd_scene load_steps=2 format=3]\n"
+              "\n"
+              "[ext_resource type=\"Script\" path=\"res://scripts/boot.gd\" id=\"1_boot\"]\n"
+              "\n"
+              "[node name=\"Main\" type=\"Node3D\"]\n"
+              "script = ExtResource(\"1_boot\")\n"
+          )
+
+          edit("scripts/joystick.gd", joystick)
+          edit("scripts/game.gd", game)
+          edit("scripts/player_controller.gd", player)
+          edit("scripts/stalker.gd", stalker)
+          edit("project.godot", project)
+          edit("export_presets.cfg", presets)
+          write("scripts/boot.gd", BOOT)
+          write("scenes/main.tscn", MAIN)
+          PY
+          python3 /tmp/patch.py
+
+      - name: Install Godot and export templates
+        run: |
+          BASE=https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable
+          wget -q "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          wget -q "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
+          sudo chmod +x /usr/local/bin/godot
+          mkdir -p ~/.local/share/godot/export_templates
+          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          mv templates ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+
+      - name: Set up Android SDK and debug key
+        run: |
+          SDK=${ANDROID_HOME:-/usr/local/lib/android/sdk}
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmdline-tools;latest" > /dev/null
+          keytool -genkeypair -keystore "$HOME/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p ~/.config/godot
+          for f in editor_settings-4.tres editor_settings-4.3.tres; do
+            cat > ~/.config/godot/$f <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$SDK"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+
+      - name: Smoke test (shows script errors in the log)
+        continue-on-error: true
+        run: |
+          ABS=$(realpath "$PROJECT_DIR")
+          godot --headless --path "$ABS" --import > /dev/null 2>&1 || true
+          for f in boot game player_controller stalker joystick maxym; do
+            echo "=== compile check: $f.gd ==="
+            timeout 60 godot --headless --path "$ABS" --check-only --script res://scripts/$f.gd 2>&1 | grep -E "ERROR|rror|Parse" | head -10 || true
+          done
+          timeout 90 godot --headless --path "$ABS" --quit-after 180 > /tmp/smoke.log 2>&1 || true
+          echo "=== Lines with errors (empty list = the game starts fine) ==="
+          grep -nE "ERROR|Parse Error|SCRIPT ERROR|Invalid|Identifier not" /tmp/smoke.log | head -40 || true
+          echo "=== Full log tail ==="
+          tail -n 40 /tmp/smoke.log
+
+      - name: Build APK
+        run: |
+          ABS=$(realpath "$PROJECT_DIR")
+          mkdir -p "$ABS/build"
+          godot --headless --path "$ABS" --import || true
+          godot --headless --path "$ABS" --export-debug "Android" "$ABS/build/TinUbudynku.apk"
+          test -f "$ABS/build/TinUbudynku.apk"
+          ls -lh "$ABS/build"
+          echo "APK_PATH=$ABS/build/TinUbudynku.apk" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TinUbudynku-apk
+          path: ${{ env.APK_PATH }}
+
+      - name: Publish APK to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" "$APK_PATH" \
+            --title "APK build ${{ github.run_number }}" \
+            --notes "Debug APK, Godot ${GODOT_VERSION}"
